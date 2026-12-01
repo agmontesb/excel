@@ -38,6 +38,8 @@ class Cell(namedtuple('Cell', ['address', 'formula_', 'value', 'style', 'span'],
     @property
     def formula(self):
         fml = self.formula_ if self.formula_ is not None else str(self.value)
+        e_code, e_val = (XlErrors.REF_ERROR.code, XlErrors.REF_ERROR.value)
+        fml = fml.replace(f'{e_code}:{e_code}', e_code).replace(e_code, e_val)
         return fml
 
     @property

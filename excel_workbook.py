@@ -10,6 +10,7 @@ import itertools
 from typing import Protocol, Type
 from collections.abc import Callable
 from enum import Enum, Flag
+from bisect import bisect_right
 import logging
 
 import excelxml
@@ -164,6 +165,8 @@ def pass_anchors(coord1, coord2):
         ("'sheet1'!A$12", "'sheet2'!$D2") => "'sheet2'!D$2"
 
     """
+    if '$' not in coord1:
+        return coord2
     anchors = ['$' if x[0] == '$' else '' for x in cell_pattern.match(coord1).groups()[1:]]
     sheet_name, *coords = cell_pattern.findall(coord2.replace('$', ''))[0]
     sheet = '' if not sheet_name else f"'{sheet_name}'!"
@@ -187,7 +190,7 @@ def coords_from_range(rng:str) -> dict[str, int]:
     return dict(min_col=min_col, min_row=min_row, max_col=max_col + 1, max_row=max_row + 1)
 
 
-def shrink_range(linf:str, lsup:str, changes:list[str]) -> list[str]:
+def shrink_range(xlref:str, changes:list[str], isSorted=True) -> list[str]:
     """
         Examples:
         parameters /=> known bug => answer 
@@ -206,28 +209,38 @@ def shrink_range(linf:str, lsup:str, changes:list[str]) -> list[str]:
         # Se puede incluir la hoja del ancla:
         ("'sht1'!J9", "'sht2'!O15", ['J', 'K', 'L']) /=> ["'sht1'!J9", "'sht2'!L15"]
     """
+    sht, xlrng = tbl_address(xlref)
+    prefix = f"'{sht}'!" if sht else ''
+    anchors = xlrng.split(':')
     del_what = 'row' if changes[0].isnumeric() else 'col'
     bflag = del_what == 'col'
-    k1, k2, fnc, gnc = (2, 3, code_alpha, alpha_code) if bflag else (3, 2, int, str)
-    ucol = cell_pattern.match(lsup).group(k1)
-    # lx_row = cell_pattern.match(changes[0]).group(k2)
-    row_changes = [
-        x for x in changes 
-        if x <= ucol
-    ]
-    if not row_changes:
-        return linf, lsup
-    min_col = fnc(row_changes[0]) if linf in changes else (fnc(row_changes[0]) - 1)
-    n = len(row_changes)
-    answ = [linf]
-    for x in (linf, lsup)[1 - int(linf in changes):]:
-        tpl = list(cell_pattern.match(x).groups())
-        tpl[2 - int(bflag)] = gnc(max(min_col, (fnc(tpl[2 - int(bflag)]) - n)))
-        sht, col, row = tpl
-        x = f"'{sht}'!{col}{row}" if sht else f"{col}{row}"
-        answ.append(x)
+    k1, fnc, gnc = (1, code_alpha, alpha_code) if bflag else (2, int, str)
+    if not isSorted:
+        changes = sorted(changes, key=fnc)
+    grps = list(zip(*map(lambda cell: cell_pattern.match(cell.replace('$', '')).groups(), anchors)))
+    bcol, ucol = (grps[k1] + ('',))[:2]
+    if ucol not in changes and bcol not in changes:
+        return f'{prefix}{":".join(anchors)}'.rstrip(':')
+    # if bcol in changes and (ucol in changes or not ucol):
+    if bcol in changes and not ucol:
+        return XlErrors.REF_ERROR.code
 
-    return answ[-2:]
+    codes = list(map(fnc, [bcol, ucol]))
+    for npos, x in enumerate((bcol, ucol)):
+        if x not in changes:
+            continue
+        inc = 1 if not npos else -1
+        while x in changes and codes[0] <= codes[1]:
+            codes[npos] = code = fnc(x) + inc
+            x = gnc(code)
+    if codes[0] > codes[1]:
+        return XlErrors.REF_ERROR.code
+    # Dominio cell
+    cells = list(map(gnc, codes))
+    pairs = (cells, grps[-1]) if k1 == 1 else (grps[-2], cells)
+    anchor_mappings = [f'{col}{row}' for col, row in zip(*pairs)]
+    linf, lsup = list(map(pass_anchors, anchors, anchor_mappings))
+    return f'{prefix}{linf}:{lsup}'
 
 
 def cells_in_range(ref_range: str, excel_slice: tuple[str, ...] | str) -> list[str]:
@@ -424,7 +437,7 @@ class ExcelWorksheet(ExcelCollection):
         ws = wb['#' + sht]
 
         if link_code in wb.links:
-            wb.links[link_code].difference_update([f"'{self.id}'!{tbl.id}"])
+            wb.links[link_code].difference_update([f"'{tbl.parent.id}'!{tbl.id}"])
             if not wb.links[link_code]:
                 wb.links.pop(link_code)
                 # Se trata de un parámetro:
@@ -442,7 +455,7 @@ class ExcelWorksheet(ExcelCollection):
                 codes = tbl.get_cells_to_calc(to_process.pop(tbl))
                 answer.setdefault(tbl, set()).update(codes)
                 ext_dep_df = tbl.external_dependents(codes)
-                if ext_dep_df.empty:
+                if ext_dep_df is None or ext_dep_df.empty:
                     continue
                 for lnk, dep in list(ext_dep_df.dependent.items()):
                     sht_id, tbl_id = cell_pattern.match(dep).groups()[:2]
@@ -612,90 +625,66 @@ class ExcelWorksheet(ExcelCollection):
 
             # ** Modificación de fórmulas que están enlazadas con los códigos a eliminar **          
             direct_desc = flatten_sets(df.loc[list(cells)].dependents) - set(codes)
-            mask = df.code.isin(direct_desc)
-            fmls_df = df.loc[mask, ['fml', 'code']]
 
-            # transformación fml a dominio cell
-            code_ndx = dict(zip(df.code, df.index))
-            fmls_df = tbl.set_field(code_ndx, field='code', data=fmls_df, with_dependents=False)
-
-            # case_lst: lambda fnc que una lista de celdas las convierte en una lista de columnas
-            # (kcase = 1) o una lista de filas (kcase = 2)
-            # case_lst(['A1', 'C10', 'B5'], 1) = ['A', 'C', 'B']
-            # case_lst(['A1', 'C10', 'B5'], 2) = ['1', '10', '5']
+            ext_deps = tbl.external_dependents(tbl.data.code.to_list())
+            ext_pairs = {}
+            [ext_pairs.setdefault(tpl[0], set()).add(tpl[1]) for addr in set(ext_deps.dependent.to_list()) if (tpl := tbl_address(addr))]
+            # Se hace esta asignación acá para asegur que la propagación del error 
+            # se haga solo hasta el final que se procesan las tablas en que efectivamente 
+            # se borraron las filas/columnas
+            ext_pairs[tbl.parent.id] = set(direct_desc)
 
             k_case = 1 if 'col_offset' in offset_kwargs else 2
-            case_lst = lambda lst, kcase: [
-                tpl[kcase] for x in lst 
-                if (tpl := cell_pattern.match(x).groups())
-            ]
+            case_lst = XlRef.case_lst
+            fnc = code_alpha if k_case == 1 else int
 
             changes = list(collections.Counter(case_lst(cells, k_case)).keys())
+            changes.sort(key=fnc)
+
             err_ref = err_ref_cell
             err_sht_code, _ = tbl_address(err_ref_code)
-            err_sht = None if tbl.parent.id == err_sht_code else ws.parent[f'#{err_sht_code}'].title
-            pairs = []
-            def replacement(m):
-                if m[1] != err_sht:
-                    # En el dominio cell, cuando se tiene sht in cell, esa cell no 
-                    # está en la tabla a procesar
-                    return m[0]
-                if ':' in m[0]:
-                    # Cuando se tiene un rango de celdas en la fórmula ('A20:D30') dos casos:
-                    m = tbl_pattern.match(m[0])
-                    prefix = f"'{m[1]}'!" if m[1] else ''
-                    linf, lsup = map(lambda x: f"{prefix}{x}", m[0].replace('$', '').split(':'))
-                    if all(x in changes for x in case_lst((linf, lsup), k_case)):
-                        # 1 - Cuando los anclas ('A20' y 'D30') ambas se encuentran dentro de las códigos 
-                        #     a eliminar entrega 'err_ref'
-                        return err_ref
-                    # 2 - Cuando alguna de las anclas se encuentra dentro de los códigos a eliminar.
-                    #     encoge el rango ('shrink_range') y los almacena para procesamiento posterior.
-                    left, right = shrink_range(linf, lsup, changes)
-                    [pairs.append(tpl) for tpl in zip((linf, lsup), (left, right)) if tpl[0] != tpl[1]]
+            err_sht = ws.parent[f'#{err_sht_code}'].title
 
-                    # Se deja para ser procesados posteriormente.
-                    return m[0]
-                # Cuando se tiene una referencia de celda ('D25'), si su código está dentro de los códigos
-                # a eliminar, se entrega 'err_ref' en caso contrario no toma acción alguna.
-                key = case_lst((m[0].replace('$', ''), ), k_case)[0]
-                return err_ref if key in changes else m[0]
+            shr_pattern = [
+                re.compile(rf"(?<='{err_sht}'!)\$?[A-Z]+\$?[0-9]+(?::\$?[A-Z]\$?[0-9]+)?"),
+                re.compile(rf"(?:(?<='{err_sht}'!)|(?<=[^:!]))\$?[A-Z]+\$?[0-9]+(?::\$?[A-Z]\$?[0-9]+)?")
+            ]
+            wb = ws.parent
+            for ws_id, cell_codes in ext_pairs.items():
+                sht = wb[f'#{ws_id}']
+                tbl_ids = {}
+                [tbl_ids.setdefault(tpl[1], set()).add(addr) for addr in cell_codes if (tpl := cell_address(addr))]
+                for tbl_id, direct_desc in tbl_ids.items():
+                    df = sht[f'#{tbl_id}'].data
 
-            fmls_df.loc[:, 'fml'] = fmls_df.fml.str.replace(
-                rgn_pattern_grp,
-                replacement,
-                regex=True
-            )
-            if pairs:
-                pairs = set(pairs)
-                map_pairs = dict(tpl  if tpl[0] in cells else tpl[::-1] for tpl in pairs)
-                fmls_df.loc[:, 'fml'] = fmls_df.fml.str.replace(
-                    cell_pattern,
-                    lambda m: pass_anchors(m[0], map_pairs.get(m[0].replace('$', ''), m[0])),
-                    regex=True
-                )
+                    mask = df.code.isin(direct_desc)
+                    fmls_df = df.loc[mask, ['fml', 'code']]
 
-            # transformación fml a dominio code
-            code_ndx = df.code.to_dict()
-            code_ndx[err_ref_cell] = err_ref_code
-            fmls_df = tbl.set_field(code_ndx, field='code', data=fmls_df, with_dependents=False)
+                    # transformación fml a dominio cell
+                    code_ndx = dict(zip(df.code, df.index))
+                    fmls_df.fml = fmls_df.fml.apply(lambda fml: ExcelTable.translate_fml(fml, code_ndx))
 
-            # Integramos la fórmulas modificadas al df
-            df.loc[fmls_df.index, fmls_df.columns] = fmls_df
+                    comp_pattern = shr_pattern[sht.title == err_sht]
 
+                    fmls_df.loc[:, 'fml'] = fmls_df.fml.str.replace(
+                        comp_pattern,
+                        lambda m: shrink_range(m[0], changes),
+                        regex=True
+                    )
+
+                    fmls_map = fmls_df.fml.to_dict()
+                    sht[f'#{tbl_id}'].set_formulas(fmls_map)
+
+            df = tbl.data
             # Modificación de códigos
             df.loc[list(cells), 'code'] = err_ref_code
             
-            # Se eliminan en el campo dependents las referencias a los códigos a ser eliminados
-            old_codes = set(codes)
-            if (mask := df.dependents.apply(lambda x: bool(x & old_codes))).any():
-                df.loc[mask, 'dependents'] = df.loc[mask].dependents.apply(lambda x: x - old_codes)
             tbl.data = df
             changes = {fcode: err_ref_code for code in codes if (fcode := code if '!' in code else f"'{ws.id}'!{code}" )}
             ws.broadcast_changes(changes, field='code')
 
         # Eliminamos de las tablas involucradas los códigos a eliminar 
-        tbls = ws.associated_table(err_ref, scope='parameter')
+        tbls = ws.associated_table(XlErrors.REF_ERROR.code, scope='parameter')
         for tbl in tbls:
             df = tbl.data
             # Nos aseguramos que no existen duplicados
@@ -713,9 +702,6 @@ class ExcelWorksheet(ExcelCollection):
             error_origens = df.code[mask].tolist()
             to_recalc = to_recalc - set(error_origens) 
             if error_origens:
-                # mask = df.code.isin(error_origens)
-                # tbl.data.value.loc[mask] = XlErrors.REF_ERROR
-                # ws.register_code(tbl, err_ref, error_origens, default_value=XlErrors.REF_ERROR)
                 ws.propagate_error(XlErrors.REF_ERROR, [f"'{tbl.parent.id}'!{code}" for code in error_origens])
             if tbl.parent.id == ws.id:
                 kwargs = {'tbls':[tbl], **offset_kwargs}
@@ -724,34 +710,170 @@ class ExcelWorksheet(ExcelCollection):
             tbl.recalculate(tbl.recalc)
         pass
 
-    def delete(self, cell_slice: str=None, **kwargs):
-        if not kwargs:
-            excel_slice = f'{cell_slice}:{cell_slice}'.split(':', 2)[:2]
-            slice_type = cell_slice.replace(':', '')
-            is_numeric = slice_type.isnumeric()
-            is_alpha = slice_type.isalpha()
-            is_cell = not (is_numeric or is_alpha)
-            if is_cell:    # insert columns / rows
-                # Procesar un rango de valores
-                return
-            (rmin, cmin),  (rmax, cmax) = map(cell_address, self.data_rng.split(':'))
-            if is_numeric:    # insert rows
-                field = 'row_offset'
-                fnc = int
-                cmin, cmax = map(code_alpha, (cmin, cmax))
-                rmin, rmax = map(int, excel_slice)
-            else:                           # insert columns
-                field = 'col_offset'
-                fnc = code_alpha
-                cmin, cmax = map(code_alpha, excel_slice)
-                rmin, rmax = map(int, (rmin, rmax))
+    def delete_codes(ws, tbls: list[ExcelTable], items: set[str], items_type: Literal[1, 2], with_parameters: bool = True):
 
-            nitems = -(fnc(excel_slice[1]) - fnc(excel_slice[0]) + 1)
+        wb = ws.parent
+
+        fnc = lambda ndx: bool(XlRef.case_lst(ndx, items_type) & items)
+        cell_mapping_fnc = ExcelTable.mapping_fnc(items, items_type)
+
+        # gnc = lambda fml: any(set(XlRef(x).cells(items_type)) & items for x in rgn_pattern.findall(fml))
+
+        tbl_pairs = {}
+        ext_pairs = {}
+        for tbl in tbls:
+            err_ref_cell, err_ref_code = next(
+                zip(*ws.register_links(
+                    tbl, [f"'{ws.title}'!{XlErrors.REF_ERROR.code}"], default_value=XlErrors.REF_ERROR
+                    )
+                )
+            )[:2]
+            df = tbl.data
+
+            ext_deps = tbl.external_dependents(df.code.to_list())
+            if isinstance(ext_deps, pd.DataFrame) and not ext_deps.empty:
+                [ext_pairs.setdefault(tpl[0], set()).add(tpl[1]) for addr in set(ext_deps.dependent.to_list()) if (tpl := tbl_address(addr))]
+            
+            # Se hace esta asignación acá para asegur que la propagación del error 
+            # se haga solo hasta el final que se procesan las tablas en que efectivamente 
+            # se borraron las filas/columnas
+            # ext_pairs[tbl.parent.id] = set(df.loc[~df.fml.eq('')].code.to_list())
+            mask = ~df.fml.eq('') & df.index.map(lambda cell: cell_mapping_fnc(cell) != str(XlErrors.REF_ERROR))
+            tbl_pairs.setdefault(tbl.parent.id, set()).update(set(df.loc[mask].code.to_list())) 
+
+        # En este punto ext_pairs es un mapeo de tbl_ids a codes que tienen fórmulas relacionadas
+        # directa o indirectamente a los elementos a eliminar.
+
+        # keyfnc = code_alpha if items_type == 1 else int
+        # items = sorted(items, key=keyfnc)
+
+        err_ref = XlErrors.REF_ERROR.code
+        err_sht_code, _ = tbl_address(ws.parameter_code(XlErrors.REF_ERROR.code))
+        err_sht = ws.parent[f'#{err_sht_code}'].title
+
+        shr_pattern = [
+            re.compile(rf"(?<='{err_sht}'!)\$?[A-Z]+\$?[0-9]+(?::\$?[A-Z]\$?[0-9]+)?"),
+            re.compile(rf"(?:(?<='{err_sht}'!)|(?<=[^:!]))\$?[A-Z]+\$?[0-9]+(?::\$?[A-Z]\$?[0-9]+)?")
+        ]
+
+        fml_fltrs = [
+            lambda fml, case=k: any(set(XlRef(x).cells(items_type)) & items for x in shr_pattern[case].findall(fml))
+            for k in range(len(shr_pattern))
+        ]
+        key_fnc = int if items_type == 2 else code_alpha
+        changes = sorted(items, key=key_fnc)
+
+        [ext_pairs.pop(key) for key in ext_pairs.keys() & tbl_pairs.keys()]
+        for ws_id, cell_codes in itertools.chain(ext_pairs.items(), tbl_pairs.items()):
+            sht = wb[f'#{ws_id}']
+            tbl_ids = {}
+            [tbl_ids.setdefault(tpl[1], set()).add(addr) for addr in cell_codes if (tpl := cell_address(addr))]
+            for tbl_id, direct_desc in tbl_ids.items():
+                df = sht[f'#{tbl_id}'].data
+
+                # Se trabaja en el dominio 'cell' las fórmulas a examinar
+                mask = df.code.isin(direct_desc)
+                equiv_map = dict(zip(df.code, df.index))
+                fmls = (
+                    df.loc[mask, ['fml', 'code']]
+                    .assign(
+                        fml = lambda db: db.fml.apply(lambda fml: ExcelTable.translate_fml(fml, equiv_map))
+                    )
+                )
+
+                ncase = sht.title == err_sht
+                fml_fltr, comp_pattern = fml_fltrs[ncase], shr_pattern[ncase]
+
+                # Se filtran las fórmulas
+                mask = fmls.fml.apply(fml_fltr)
+                fmls_df = fmls[mask]
+
+                # Se modifican convenientemente
+                fmls_df.loc[:, 'fml'] = fmls_df.fml.str.replace(
+                    comp_pattern,
+                    lambda m: shrink_range(m[0], changes),
+                    regex=True
+                )
+
+                fmls_map = fmls_df.fml.to_dict()
+                sht[f'#{tbl_id}'].set_formulas(fmls_map)
+
+        # Se eliminan los registros involucrados
+        for tbl in tbls:
+            df = tbl.data
+            mask = df.index.map(fnc)
+            cells, codes = zip(*list(df.loc[mask].code.items()))
+            if not cells:
+                continue
+            tbl.data.loc[list(cells), 'code'] = err_ref_code
+            changes = {fcode: err_ref_code for code in codes if (fcode := code if '!' in code else f"'{ws.id}'!{code}" )}
+            ws.broadcast_changes(changes, field='code')
+
+        # En caso que dentro de las tablas a revisar no se haya eliminado un parámetro:
+        # Se   tiene en ws el parámetro G2 pero no se encuentra referenciado en ninguna de las 
+        # tablas de ws pero si en una tabla externa, en este punto nos aseguramos que esa 
+        # referencia sea eliminada también.
+        if with_parameters and (params := [param for param in ws.parameters() if fnc(param)]):
+            changes = {ws.parameter_code(param) for param in params}
+            ws.broadcast_changes(changes, field='code')
+
+        # Eliminamos de las tablas involucradas los códigos a eliminar 
+        tbls = ws.associated_table(XlErrors.REF_ERROR.code, scope='parameter')
+        to_broadcast = {}
+        for tbl in tbls:
+            df = tbl.data
+            mask = df.code.eq(err_ref_code)
+            to_recalc = flatten_sets(df.loc[mask].dependents.tolist())
+            tbl.data = df = df.drop(df.index[mask], axis=0)
+
+            mask = df.fml.str.replace('$', '').str.contains(err_ref_code)
+            error_origens = df.code[mask].tolist()
+            to_recalc = to_recalc - set(error_origens) 
+            if error_origens:
+                ws.propagate_error(XlErrors.REF_ERROR, [f"'{tbl.parent.id}'!{code}" for code in error_origens])
+
+            # reseteamos el link de error cuando no se tiene registro de origen de errores
+            try:
+                df.loc[err_ref]
+            except KeyError:
+                ws.reset_link(tbl, err_ref_code, reset_params=True)
+
+            if tbl.parent.id == ws.id:
+                to_broadcast.update(tbl.cell_displacement(cell_mapping_fnc, isDelete=True))
+            tbl.changed.extend(to_recalc)
+        # if XlErrors.REF_ERROR.code in ws.parameters():
+        #     code = ws.parameter_code(XlErrors.REF_ERROR.code)
+        #     to_broadcast[code] = str(XlErrors.REF_ERROR)
+        ws.broadcast_changes(to_broadcast, field='cell')
+        for tbl in tbls:
+            tbl.recalculate(tbl.recalc)
+        ws._data_rgn = None
+        pass
+
+    def delete(self, cell_slice: str|list[str]=None, **kwargs):
+        cell_slice = kwargs.pop('cell_slice', cell_slice)
+        if isinstance(cell_slice, str):
+            cell_slice = [cell_slice]
+        xlslice = [XlRef(x) for x in cell_slice]
+        xlref_type = set(xlref.xlref_type for xlref in xlslice)
+        if len(xlref_type) >  1:
+            raise Exception(f"Differents types of cell_slice: {cell_slice}")
+        xlref_type = xlref_type.pop()
+        if xlref_type == 3:
+            # Procesar un rango de valores
+            return
+        is_numeric = xlref_type == 2
+        items = flatten_sets(set(xlref.cells(xlref_type)) for xlref in xlslice)
+        # fnc = int if is_numeric else code_alpha
+        # items.sort(key=fnc)
+
+        if not kwargs:
+            field = 'row_offset' if is_numeric else 'col_offset'
+            nitems = -len(items)
             kwargs = {field: nitems}
-            disc_cell = f'A{excel_slice[0]}' if is_numeric else f'{excel_slice[0]}1'
+            disc_cell = f'A{list(items)[0]}' if is_numeric else f'{list(items)[0]}1'
             kwargs['disc_cell'] = ExcelTable.offset_rng(disc_cell, **{field: -1})
             tbls = self.tables
-            all_cells = [f'{alpha_code(col)}{row}' for col in range(cmin, cmax + 1) for row in range(rmin, rmax + 1)]
         else:
             # Se filtran de las tablas entregadas solo aquellas que pertenecen a la hoja en que 
             # se delete filas o columnas.
@@ -761,34 +883,44 @@ class ExcelWorksheet(ExcelCollection):
             present = kwargs.keys() & required
             assert len(present) == 3 and present & {'disc_cell', 'cell_slice'}, 'Required parameters in kwargs not present'
             kwargs = {key: kwargs[key] for key in present}
-            cell_slice = kwargs.pop('cell_slice')
-            xlslice = XlRef(cell_slice)
-            all_cells = xlslice.cells()
+
+        self.delete_codes(tbls, items, xlref_type, with_parameters = True)
 
         ws = self
         wb = ws.parent
 
-        to_process = {}
-        for tbl in tbls:
-            cells = tbl.cells_in_data_rng(all_cells)
-            if not cells:
-                continue
-            cells = list(set(cells) & set(tbl.data.index))
-            df = tbl.data
-            codes = df.loc[cells].code.tolist()
-            to_process[tbl] = set(codes)
+        # to_process = {}
+        # k_case = xlref_type
+        # for tbl in tbls:
+        #     df = tbl.data
+        #     mask = df.index.map(fnc)
+        #     cells = set(df.loc[mask].index.to_list())
+        #     equiv_map = dict(zip(df.code, df.index))
+        #     fmls = df.loc[~df.fml.eq('')].fml.apply(lambda fml: ExcelTable.translate_fml(fml, equiv_map))
+        #     mask = fmls.apply(gnc)
+        #     cells |= set(fmls.loc[mask].index.to_list())
+        #     cells = list(cells)
+        #     codes = df.loc[cells].code.tolist()
+        #     to_process[tbl] = set(codes)
 
-        params = [cell for cell in ws.parameters() if cell in all_cells]
-        for param in params:
-            pcode = ws.parameter_code(param)
-            tbls = ws.associated_table(param, scope='parameter')
-            # Se agrega una sola vez ya que posteriormente con broadcast_changes, se borra en las otras tablas
-            to_process.setdefault(tbls[0], set()).add(pcode)
+        # all_cells = list(xlslice.intersects(XlRef(tbl.data_rng)).cells())
+        # for tbl in tbls:
+        #     cells = tbl.cells_in_data_rng(all_cells)
+        #     if not cells:
+        #         continue
+        #     cells = list(set(cells) & set(tbl.data.index))
+        #     df = tbl.data
+        #     codes = df.loc[cells].code.tolist()
+        #     to_process[tbl] = set(codes)
 
-        # all_dependents = self.all_dependents(to_process=to_process.copy())
-        # [all_dependents[tbl].difference_update(to_process[tbl]) for tbl in to_process]
+        # params = [cell for cell in ws.parameters() if cell in all_cells]
+        # for param in params:
+        #     pcode = ws.parameter_code(param)
+        #     tbls = ws.associated_table(param, scope='parameter')
+        #     # Se agrega una sola vez ya que posteriormente con broadcast_changes, se borra en las otras tablas
+        #     to_process.setdefault(tbls[0], set()).add(pcode)
 
-        self.process_codes_to_delete(to_process, kwargs)
+        # self.process_codes_to_delete(to_process, kwargs)
 
         pass
 
@@ -1035,6 +1167,132 @@ class ExcelTable(ExcelObject):
         )
         return df
     
+    def register_formula_anchors(tbl, fmls: dict[str, str], data: None | pd.Dataframe = None):
+        def cell_list(fml):
+            if not fml:
+                return []
+            fml = fml.replace('$', '')
+            it = rgn_pattern.finditer(fml)
+            components = set()
+            for m in it:
+                sht, xlslice = tbl_pattern.match(m[0]).groups()
+                prefix = f"'{sht}'!" if sht else ''
+                components.update(prefix + x for x in xlslice.split(':'))
+            return components
+
+        df = tbl.data if data is None else data
+        cells_in_fmls = set(itertools.chain(*[cell_list(x) for x in fmls.values()]))
+        cell_links = cells_in_fmls - set(df.index)
+        if not cell_links:
+            return df
+        # Se ubican las celdas vacías que enlazan las fórmulas
+        empty_cells = tbl.cells_in_data_rng(list(cell_links))
+        links = list(cell_links.difference(empty_cells))
+        if empty_cells:
+            # Solo se crean las celdas vacías que aparecen en la fórmula para efectos de 
+            # que existan los códigos al momento de codificarlas.
+            df = tbl.add_empty_cells(empty_cells, data=df, ftype='?')
+        # Enlaces externos/parámetros
+        if not links:
+            return df
+        ws = tbl.parent
+        cell_links, code_links, value_links = ws.register_links(tbl, links, default_value=EMPTY_CELL)
+        ref_cells = set(links) - set(cell_links)
+        if ref_cells:
+            # ref_cells: Records que existen para asegurar el código de una celda, no están enlazadas.
+            to_process = {}
+            wb = ws.parent
+            for cell in ref_cells:
+                sht_name, cell = tbl_address(cell)
+                atbl = wb[sht_name].associated_table(cell)
+                to_process.setdefault(atbl, []).append(cell)
+            for atbl, cells in to_process.items():
+                atbl.add_empty_cells(cells, ftype='?')
+            ref_cell, ref_code, ref_value = ws.register_links(tbl, links, default_value=EMPTY_CELL)
+            cell_links.extend(ref_cell)
+            code_links.extend(ref_code)
+            value_links.extend(ref_value)
+        df = tbl.add_empty_cells(cell_links, data=df)
+        df.loc[cell_links, ['code', 'value']] = list(zip(code_links, value_links))
+        return df
+
+    @staticmethod
+    def mapping_fnc(items: set[str], xlref_type: Literal[1, 2], isDelete:bool=True, map_error: bool=False) -> Callable[[str, bool], str]:
+        def cell_mapping(cell, xlref_type, ndxs, deltas, isDelete, map_error):
+            try:
+                emember = XlErrors.from_code(cell)
+                return str(emember) if map_error else cell
+            except ValueError:
+                pass
+            tpl = list(XlRef(cell).coords[:2])
+            ndx = tpl[2 - xlref_type]
+            if isDelete and ndx in skeys:
+                return str(XlErrors.REF_ERROR) if map_error else XlErrors.REF_ERROR.code
+            pos = bisect_right(ndxs, ndx) - 1
+            ndx += (-1 if isDelete else 1) * deltas[pos]
+            tpl[2 - xlref_type] = ndx
+            return pass_anchors(cell, str(XlRef(tuple(tpl))))
+
+        key_fnc = int if xlref_type == 2 else code_alpha
+        skeys = sorted(key_fnc(x) for x in items)
+
+        INC = 1
+        total = 0
+        ndx = 1
+        key = 1
+        pairs = []
+        for skey in skeys:
+            if skey != ndx + INC:
+                pairs.append((key, total))
+                key = ndx = skey
+            else:
+                ndx +=INC
+            total += 1
+        pairs.append((key, total))
+
+        ndxs, deltas = zip(*pairs)
+        skeys = set(skeys)
+        mapping_fnc = lambda cell, isDelete=isDelete, map_error=map_error: cell_mapping(cell, xlref_type, ndxs, deltas, isDelete, map_error)
+        return mapping_fnc
+
+
+    def cell_displacement(tbl, mapping_fnc: Callable[[str, bool], str], isDelete:bool=True) -> dict[str,str]:
+        """
+        Mapea las cells de tbl.data.index de acuerdo a a la mapping_fnc que sse obtiene a traves del método estatico
+        mapping_fnc.
+        Entrega un mapeo de code a modified cells para que la ws parent lo broadcast al resto del wb
+        """
+        df = tbl.data
+        cells = df.index.to_list()
+
+        cells_map = dict(zip(cells, [mapping_fnc(cell, isDelete) for cell in cells]))
+        
+        ext_deps = tbl.external_dependents()
+        if isinstance(ext_deps, pd.DataFrame):
+            ext_codes = [code.split('!')[-1] for code in set(ext_deps.index.values)]
+            mask = df.code.isin(ext_codes)
+            pairs = df.loc[mask].code.items()
+            pairs = [tpl for tpl in pairs if cells_map[tpl[0]] != tpl[0]]
+        else:
+            pairs = {}
+
+        tbl.data.rename(index=cells_map, inplace=True)
+
+        data_rng = XlRef(tbl.data_rng)
+        corners = [mapping_fnc(cell, isDelete) for cell in data_rng.xlslice_corners()]
+        tbl.data_rng = ':'.join(corners)
+
+        if not pairs:
+            return {}
+        ws = tbl.parent
+        ws_id, ws_title = ws.id, ws.title
+        to_broadcast = {
+            f"'{ws_id}'!{code}": f"'{ws_title}'!{cell}" 
+            for cell, code in pairs
+        }
+        return to_broadcast
+
+
     def set_records(tbl, values: dict[str, str] | dict[str, Any], field:Literal['fml', 'value', 'parameter']='fml'):
         """
         Set the values of a specific field ('fml' or 'value') for the given cells in the table.
@@ -1088,48 +1346,19 @@ class ExcelTable(ExcelObject):
         # tabla o a enlaces externos/parámetros.
         circular_refs = {}
         if field == 'fml':
-            cells_in_fmls = set(itertools.chain(*[cell_list(x) for x in values.values()]))
-            cell_links = cells_in_fmls - set(df.index)
-            if cell_links:
-                # Se ubican las celdas vacías que enlazan las fórmulas
-                empty_cells = tbl.cells_in_data_rng(list(cell_links))
-                links = list(cell_links.difference(empty_cells))
-                if empty_cells:
-                    # Solo se crean las celdas vacías que aparecen en la fórmula para efectos de 
-                    # que existan los códigos al momento de codificarlas.
-                    df = tbl.add_empty_cells(empty_cells, data=df, ftype='?')
-                # Enlaces externos/parámetros
-                if links:
-                    ws = tbl.parent
-                    cell_links, code_links, value_links = ws.register_links(tbl, links, default_value=EMPTY_CELL)
-                    ref_cells = set(links) - set(cell_links)
-                    if ref_cells:
-                        # ref_cells: Records que existen para asegurar el código de una celda, no están enlazadas.
-                        to_process = {}
-                        wb = ws.parent
-                        for cell in ref_cells:
-                            sht_name, cell = tbl_address(cell)
-                            atbl = wb[sht_name].associated_table(cell)
-                            to_process.setdefault(atbl, []).append(cell)
-                        for atbl, cells in to_process.items():
-                            atbl.add_empty_cells(cells, ftype='?')
-                        ref_cell, ref_code, ref_value = ws.register_links(tbl, links, default_value=EMPTY_CELL)
-                        cell_links.extend(ref_cell)
-                        code_links.extend(ref_code)
-                        value_links.extend(ref_value)
-                    df = tbl.add_empty_cells(cell_links, data=df)
-                    df.loc[cell_links, ['code', 'value']] = list(zip(code_links, value_links))
-
+            df = tbl.register_formula_anchors(values, data=df)
             # Se agregan a los dependents de las variables independientes de las fórmulas el 
             # 'code' correspondiente de la celda a recibir la fórmula.
             # for code, cells in value_cells.to_dict().items():
             # all_up_codes = set()
             for cell, fml in values.items():
                 up_codes = tbl.get_cells_to_calc([cell], data=df, isCoded=False)
-                cells_in_fml = set(itertools.chain(*[XlRef(x).cells() for x in rgn_pattern.findall(fml)]))
-                fcells = list(cells_in_fml & set(df.index))
+                # cells_in_fml = set(itertools.chain(*[XlRef(x.replace('$', '')).xlslice_corners() for x in rgn_pattern.findall(fml)]))
+                # fcells = list(cells_in_fml & set(df.index))
+                mask = df.index.map(lambda x: tbl.is_cell_in_fml(x, fml))
+                fcells = df.loc[mask].index.to_list() 
                 code = df.loc[cell].code
-                bExistCircRef = cells_in_fml & set(up_codes)
+                bExistCircRef = set(fcells) & set(up_codes)
                 if bExistCircRef:
                     df.loc[cell, 'res_order'] = 1
                     circular_refs[code] = fcells
@@ -1233,13 +1462,13 @@ class ExcelTable(ExcelObject):
         fmls = df.loc[to_clear].fml.apply(lambda x: tbl.encoder('decode', x, df=df)).tolist()
         excel_slice = [term.replace('$', '')  for fml in fmls for term in rgn_pattern.findall(fml)]
 
-        to_clear_coded = df.loc[to_clear].code.tolist()
-        encoded_keys = tbl._cell_rgn(excel_slice)
+        to_clear_coded = set(df.loc[to_clear].code.tolist())
+        encoded_keys = encoded_keys = list(set(itertools.chain(*[XlRef(xlslice).xlslice_corners() for xlslice in excel_slice])))
 
         df.loc[encoded_keys, 'dependents'] = (
             df.loc[encoded_keys]
             .dependents
-            .apply(lambda x: x.difference_update(to_clear_coded))
+            .apply(lambda x: x - to_clear_coded)
         )
         # Se convierten las cells de fml a values:
         df.loc[to_clear, ['fml', 'res_order', 'ftype']] = ['', 0, '#']
@@ -1386,90 +1615,6 @@ class ExcelTable(ExcelObject):
         ws._objects.pop(ndx)
 
     @staticmethod
-    def set_field_old(changes: dict[str, Any], *, field: Literal['code', 'cell']= 'code', with_dependents: bool = True, data=None):
-        """
-        Update the specified field ('code' or 'cell') in the provided DataFrame based on the given changes.
-        The Dataframe is assumed to has at least the columns 'fml' y 'code' and an index of 'cell'. 
-        The formulas ('fml') is assumed to be coded.
-        changes: A dictionary where keys are the original values and values are the new values to set.
-        field: The field to update ('code' for codes, 'cell' for cell addresses).
-        with_dependents: A boolean indicating whether to also update dependents when updating codes.
-
-        Examples:
-        wb = ExcelWorkbook('MyBook')
-        sht1 = wb.create_worksheet('Sht1')
-        tbl1 = sht1.create_table('tbl1', 'A1:P100')
-        sht2 = wb.create_worksheet('Sht2')
-        tbl2 = sht2.create_table('tbl2', 'A1:P100')
-
-        tbl1.set_formulas({'A1': "='Sht2'!A1 + 'Sht2'!A10"}, recalc=True)
-        tbl2.set_values({'A10':20}, recalc=True)
-
-        assert tbl2.data.loc['A10'].value == 20
-        assert tbl1.data.loc['A1'].fml == "='sheet2'!A2 + 'sheet2'!A1"
-        assert tbl1.data.loc['A1'].value == 20
-
-
-        **** To decode the 'fml' field:
-        df = tbl1.data
-        eqv_tbl = dict(zip(df.code, df.index))
-        new_df = ExcelTable.set_field(eqv_tbl, field='code', data=df, with_dependents=False)
-
-        assert new_df.loc['A1'].fml == "='Sht2'!A1 + 'Sht2'!A10"
-        assert all(new_df.index == new_df.code.tolist())
-
-        **** To encode the 'fml' field:
-        eqv_tbl = df.code.to_dict()
-        new_df = ExcelTable.set_field(eqv_tbl, field='code', data=df, with_dependents=False)
-
-        assert new_df.loc['A1'].fml == df.loc['A1'].fml
-        assert (new_df.code == df.code).all()
-
-        """
-        assert isinstance(data, pd.DataFrame)
-        df = data
-        if field == 'code':
-            if not (gmask := df.code.isin(list(changes.keys()))).any():
-                return df
-            direct_desc = set(df.loc[gmask].code)
-            if with_dependents:
-                direct_desc |= flatten_sets(df.loc[gmask].dependents)
-            mask = df.code.isin(direct_desc)
-            def replacement(m):
-                if ':' in m[0]:
-                    m = tbl_pattern.match(m[0])
-                    prefix = f"'{m[1]}'!" if m[1] else ''
-                    linf, lsup = map(lambda x: f"{prefix}{x}", m[0].replace(prefix, '').replace('$', '').split(':'))
-                    linf = changes.get(linf, linf)
-                    lsup = changes.get(lsup, lsup)
-                    lsup = lsup.split('!')[-1]
-                    linf, lsup = map(lambda tpl: pass_anchors(*tpl), zip(m[0].split(':'), (linf, lsup)))
-                    sub_str = ':'.join([linf, lsup])
-                    return sub_str
-                key = m[0].replace('$', '')
-                return pass_anchors(m[0], changes[key]) if key in changes else m[0]
-
- 
-            df.loc[mask, 'fml'] = df[mask].fml.str.replace(
-                rgn_pattern_grp,
-                replacement,
-                regex=True
-            )            
-            # Modificación de códigos
-            df.loc[gmask, 'code'] = [changes[key] for key in df.loc[gmask].code]
-
-            if with_dependents and (mask := df.dependents.apply(lambda x: bool(x & changes.keys()))).any():
-                # Modificación de dependdents
-                fnc = lambda x: set(changes.get(y, y) for y in x)
-                df.loc[mask, 'dependents'] = df.loc[mask].dependents.apply(fnc)
-        else:  # field == 'cell'
-            mask = df.code.isin(changes.keys())
-
-            keys = df.loc[mask, 'code'].apply(changes.get)
-            df.rename(index=keys, inplace=True)
-        return df
-
-    @staticmethod
     def set_field(changes: dict[str, Any], *, field: Literal['code', 'cell']= 'code', with_dependents: bool = True, data=None):
         """
         Update the specified field ('code' or 'cell') in the provided DataFrame based on the given changes.
@@ -1598,8 +1743,10 @@ class ExcelTable(ExcelObject):
             .set_index('code')
         )
         formulas = []
+        equiv_table = dict(zip(df.index, df.index))
         for (res_order, ftype), cells in df[gmask].groupby(['res_order', 'ftype']):
-            cells.fml = self.encoder('decode', cells.fml, df=df)
+            cells.fml = cells.fml.apply(lambda fml: self.translate_fml(fml, equiv_table, map_error=True))
+            # cells.fml = self.encoder('decode', cells.fml, df=df)
             if ftype == '$' or len(cells) == 1:
                 formulas.extend(
                     [
@@ -1783,7 +1930,7 @@ class ExcelTable(ExcelObject):
         códigos de celdas. Si se devuelve None, se recalculan todas las celdas.
 
         """
-        init_changed = list(set(init_changed))
+        init_changed = list(set(init_changed) & set(self.data.code.to_list()))
         df = self.data if data is None else data 
         df = (
             df
@@ -2074,7 +2221,7 @@ class ExcelTable(ExcelObject):
         )
 
     @classmethod
-    def translate_fml(cls, fml: str, equiv_table: dict[str, str]):
+    def translate_fml(cls, fml: str, equiv_table: dict[str, str], map_error:bool=False):
         xlrefs = rgn_pattern.findall(fml)
         if not xlrefs:
             return fml
@@ -2089,16 +2236,14 @@ class ExcelTable(ExcelObject):
             for cell in cells:
                 key = cell.replace('$', '')
                 code = equiv_table.get(key, key)
-                # Se decide no identificar códigos de error y omitir el pas_anchors 
-                # para esos casos para permitir que se pueda reconstruir la fórmula inicial
-                # que incluye (de existir) anchor
-                # sht, col, row = cell_pattern.match(code).groups()
-                # if col != LINK_PREFIX + ERR_CODE_PREFIX: 
-                #     code = pass_anchors(cell, code)
-                # else:
-                #     k = int(row)
-                #     code = list(XlErrors)[k].value
-                code = pass_anchors(cell, code)
+                if map_error:
+                    try:
+                        emember = XlErrors.from_code(code)
+                        code = str(emember)
+                    except ValueError:
+                        code = pass_anchors(cell, code)
+                else:
+                    code = pass_anchors(cell, code)
                 codes.append(code)
             if bflag:
                 codes[-1] = codes[-1].split('!')[-1]
@@ -2252,7 +2397,7 @@ class ExcelTable(ExcelObject):
         )
         return fmls
     
-    def external_dependents(tbl, codes, fmls=None) -> pd.DataFrame:
+    def external_dependents(tbl, codes=None, fmls:None | list[pd.DataFrame] = None) -> pd.DataFrame:
         """
         Retrieve the external dependents of the specified codes in the table.
         tbl: The ExcelTable instance containing the codes.
@@ -2262,23 +2407,27 @@ class ExcelTable(ExcelObject):
         """
         ws = tbl.parent
         wb = ws.parent
-        fmls = fmls or [pd.DataFrame(columns=['code', 'dependent'])]
-        external_links = [key for key in set(wb.links.keys()) & set(f"'{ws.id}'!{code}" for code in codes)]
-        etables = flatten_sets([wb.links[code] for code in external_links])
-        for etbl in etables:
-            sht_id, tbl_id = tbl_address(etbl)
-            df = wb['#' + sht_id]['#' + tbl_id].data
+        if codes:
+            external_links = [key for key in set(wb.links.keys()) & set(f"'{ws.id}'!{code}" for code in codes)]
+        else:
+            external_links = [lnk for lnk in wb.links.keys() if lnk.startswith(f"'{ws.id}'!{tbl.id}")]
+        if external_links:
+            fmls = fmls or []
+            etables = flatten_sets([wb.links[code] for code in external_links])
+            for etbl in etables:
+                sht_id, tbl_id = tbl_address(etbl)
+                df = wb['#' + sht_id]['#' + tbl_id].data
 
-            dep_df = df.loc[df.code.isin(external_links), ['code', 'dependents']]
-            dep_pairs = [(code, f"'{sht_id}'!{x}") for _, (code, dep) in dep_df.iterrows() for x in dep]
-            fml_df = pd.DataFrame(dep_pairs, columns=['code', 'dependent'])
-            fmls.append(fml_df)
-        fmls = (
-            pd.concat(fmls)
-            .drop_duplicates()
-            .set_index('code')
-            .sort_index()
-        )
+                dep_df = df.loc[df.code.isin(external_links), ['code', 'dependents']]
+                dep_pairs = [(code, f"'{sht_id}'!{x}") for _, (code, dep) in dep_df.iterrows() for x in dep]
+                fml_df = pd.DataFrame(dep_pairs, columns=['code', 'dependent'])
+                fmls.append(fml_df)
+            fmls = (
+                pd.concat(fmls)
+                .drop_duplicates()
+                .set_index('code')
+                .sort_index()
+            )
         return fmls
 
     def cells(tbl, row_slice, col_slice):
@@ -2298,13 +2447,11 @@ class ExcelTable(ExcelObject):
         value_cells = set(cell_rgn) & set(df.index)
         empty_cells =list(cell_rgn - value_cells)
         value_cells = list(value_cells)
-        # ['address', 'formula_', 'value', 'style', 'span']
-        #(changes: dict[str, Any], *, field: Literal['code', 'cell']= 'code', with_dependents: bool = True, data=None):
         changes = dict(zip(df.code, df.index))
-        records = (
-            tbl.set_field(changes, field='code', with_dependents=False, data=df.loc[value_cells, ['fml', 'value', 'code']])
-            .drop(columns=['code'])
-        ).values
+        df = df.loc[value_cells, ['fml', 'value', 'res_order', 'code']]
+        df.fml = df.fml.apply(lambda fml: ExcelTable.translate_fml(fml, changes))
+        records = df.values
+                                     
         answ = {}
         [
             answ.__setitem__(key, excelxml.Cell(key, *record))

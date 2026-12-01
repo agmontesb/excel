@@ -14,7 +14,7 @@ from excel_workbook import (
     TABLE_DATA_MAP, ExcelWorkbook, ExcelTable, XlErrors, 
     cell_address, cell_pattern, pythonize_fml, cells_in_range,
     tbl_address, rgn_pattern, EMPTY_CELL, LINK_PREFIX,
-    CIRCULAR_REF, link_pattern, XlRef
+    CIRCULAR_REF, link_pattern, XlRef, shrink_range
     )
 from utilities import TableComparator, tbl_data
 from fixtures import static_workbook as base_workbook
@@ -38,7 +38,7 @@ class TestKnownBugs:
         Cuando se borran columnas (filas?) las fórmulas que involucran directamente (cells) o 
         indirectamente (rangos) celdas eliminadas, cambian y en algunos casos no corresponden.
         """
-        bSolved = False
+        bSolved = True
 
         wb = ExcelWorkbook('MyBook')
         sht1 = wb.create_worksheet('Sht1')
@@ -80,7 +80,19 @@ class TestKnownBugs:
         assert all(predicate(fmls, 'formula'))
         assert all(predicate(calc_vals, 'value'))
 
+        (rmin, cmin), (rmax, cmax) = map(cell_address, tbl1.data_rng.split(':'))
+        codes_to_delete = [
+            cell.span for addr, cell in tbl1.cells(f'{rmin}:{rmax}', f'{cmin}:{cmax}').items() 
+            if cell_address(addr)[1] in set('EFG')
+        ]
+
         sht1.delete('E:G')
+
+        mask = [
+            cell.span for addr, cell in tbl1.cells(f'{rmin}:{rmax}', f'{cmin}:{cmax}').items() 
+            if cell.span in set(codes_to_delete)
+        ]
+        assert (not bSolved ) ^ (not mask), "No existe referencia a los datos eliminados"
 
         req_fmls = {
             'A4': '=+SUM(C4:D4)',
@@ -97,16 +109,16 @@ class TestKnownBugs:
         assert (not bSolved ) ^ all(predicate(req_fmls, 'formula'))
 
         req_vals = {
-            'A4': 3,
-            'A5': 6,
-            'A6': 15,
-            'A7': 15,
-            'A8': 7,
-            'A9': 6,
-            'A10': 6,
-            'A11': 6,
-            'A12': 9,
-            'A13': 12
+            'A4': 1,
+            'A5': 1,
+            'A6': 6,
+            'A7': 6,
+            'A8': XlErrors.REF_ERROR,
+            'A9': 1,
+            'A10': 1,
+            'A11': 1,
+            'A12': 5,
+            'A13': 5
         }
 
         assert (not bSolved ) ^ all(predicate(req_vals, 'value'))
@@ -433,6 +445,7 @@ class TestXlFunctions:
         bSolved = True
         wb = ExcelWorkbook('excel_module_test')
         ws = wb.create_worksheet('sheet1')
+        wb.create_worksheet('sheet2')
         tbl = ws.create_table('tbl1', 'A1:C1000')
         tbl.set_records(dict(A1=5), field='value')
         try:
@@ -534,6 +547,41 @@ class TestBaseWorkbook:
 
 
 class TestHelperMethods:
+
+    def test_mapping_fnc(self):
+        items = set('GHIKL')
+        values = {'F3': 1, 'G3': 2, 'H3': 3, 'I3': 4, 'J3': 5, 'K3': 6, 'L3': 7, 'M3': 8}
+        required = {'F3': 1, 'J3': 2, 'K3': 3, 'L3': 4, 'M3': 5, 'P3': 6, 'Q3': 7, 'R3': 8}
+
+        # Insert (isDelete = False)
+        col_mapping_fnc = ExcelTable.mapping_fnc(items, xlref_type=1, isDelete=False)
+
+        calc = {col_mapping_fnc(cell): val for cell, val in values.items()}
+        assert calc == required
+
+        # Delete (isDelete = True)
+        # '#REF!' indica que la celda esta en el rango a borrar
+        required = {
+            'F3': 'F3', 'G3': '#REF!', 'H3': '#REF!', 'I3': '#REF!', 'J3': 'G3',
+            'K3': '#REF!', 'L3': '#REF!', 'M3': 'H3'
+        }
+
+        col_mapping_fnc = ExcelTable.mapping_fnc(items, xlref_type=1, isDelete=True)
+
+        calc = {cell: col_mapping_fnc(cell) for cell in values}
+        assert calc == required
+
+
+    def test_shrink_range(self):
+        xlslices = ['E3:H3', '$E3:K$3', 'G3:L3', 'F3:J3', 'G3:I3', 'H3', 'J3']
+        required = ['E3:F3', '$E3:G$3', 'G3:G3', 'F3:G3', '#REF!', '#REF!', 'G3']
+
+        items = list('GHIKL')
+        mapping_fnc = ExcelTable.mapping_fnc(set(items), xlref_type=1, map_error=True)
+        answ = list(map(lambda x: shrink_range(x, items), xlslices))
+
+        answ = [':'.join(map(mapping_fnc, xlref.split(':'))).strip(':') for xlref in answ]
+        assert answ == required
 
     def test_set_field(self, base_workbook):
         tbl = base_workbook['#sheet2']['#B']

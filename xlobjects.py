@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Dict, Iterator, List, TypedDict
+from typing import Dict, Iterator, List, Literal, TypedDict
 from enum import Enum, Flag
 import re
 
@@ -103,6 +103,16 @@ class XlErrors(Inmutable, Enum):
     def code(self):
         id = list(self.__class__._value2member_map_.keys()).index(self.value)
         return f'{ERR_CODE_PREFIX}{id}'
+
+    @classmethod
+    def from_code(cls, code: str) -> XlErrors | None:
+        if not code.startswith(ERR_CODE_PREFIX):
+            raise ValueError("Invalid error code format")
+        try:
+            id = int(code[len(ERR_CODE_PREFIX):])
+            return list(cls)[id]
+        except (ValueError, IndexError):
+            raise ValueError("Invalid error code")
   
     def __hash__(self):
         return super().__hash__()
@@ -188,19 +198,23 @@ class XlRef:
 
             try:
                 (tl_row, tl_col),  (br_row, br_col) = map(cell_address, (tl_ref, br_ref))
+                self.xlref_type = 3
                 # tl_row, br_row = map(int, (tl_row, br_row))
                 # tl_col, br_col = map(code_alpha, (tl_col, br_col))
             except AttributeError:
                 disc = tl_ref + br_ref 
                 if disc.isnumeric():  # row(s): '5:20', '10'
+                    self.xlref_type = 2
                     tl_row, br_row = tl_ref, br_ref
                     tl_col, br_col = MIN_COLS, MAX_COLS
                 elif disc.isalpha():    # column(s): 'A:C', 'Z'
+                    self.xlref_type = 1
                     tl_col, br_col = tl_ref, br_ref
                     tl_row, br_row = str(MIN_ROWS), str(MAX_ROWS)
                 else:
                     raise ValueError(f"Invalid xlref string: {xlref}")
         elif isinstance(xlref, tuple):
+            self.xlref_type = 3
             coords = xlref
             n = len(coords)
             coords = (2*coords)[:4]
@@ -220,7 +234,7 @@ class XlRef:
 
         """
         adr = self.adr.replace('$', '')
-        return ':' not in adr and not adr.isalpha() and not adr.isnumeric()
+        return self.xlref_type == 3 and ':' not in adr
 
     @property
     def coords(self) -> tuple[int, str, int, str]:
@@ -234,7 +248,7 @@ class XlRef:
         cols = list(map(code_alpha, self._coords[1::2]))
         return (rows[0], cols[0], rows[1], cols[1])
 
-    def cells(self, column_wise: bool = True) -> Iterator[str]:
+    def cells(self, k_case: Literal[1, 2, 3] = 3, column_wise: bool = True) -> Iterator[str]:
         """
         Generates cell references within the range defined by the XlRef object.
 
@@ -251,14 +265,22 @@ class XlRef:
         """
         tl_row, tl_col, br_row, br_col = self.coords
         prefix = f"'{self.sheet}'!" if self.sheet else ''
-        if column_wise:
-            for r in range(tl_row, br_row + 1):
-                for c in range(tl_col, br_col + 1):
-                    yield f"{prefix}{alpha_code(c)}{r}"
-        else:
-            for c in range(tl_col, br_col + 1):
+        if k_case == 3:
+            if column_wise:
                 for r in range(tl_row, br_row + 1):
-                    yield f"{prefix}{alpha_code(c)}{r}"
+                    for c in range(tl_col, br_col + 1):
+                        yield f"{prefix}{alpha_code(c)}{r}"
+            else:
+                for c in range(tl_col, br_col + 1):
+                    for r in range(tl_row, br_row + 1):
+                        yield f"{prefix}{alpha_code(c)}{r}"
+        elif k_case == 1:
+            for c in range(tl_col, br_col + 1):
+                yield f"{prefix}{alpha_code(c)}"
+        else:  # k_case == 2
+            for r in range(tl_row, br_row + 1):
+                yield f"{prefix}{r}"
+
 
     def intersects(self, other: 'XlRef') -> 'XlRef | None':
         """
@@ -347,6 +369,25 @@ class XlRef:
         xlslice = ':'.join(f'{col[1]}{row[1]}' for row, col in zip(rows, cols))
         xlref = f"'{self.sheet}'!{xlslice}" if self.sheet else xlslice
         return XlRef(xlref)
+
+    @staticmethod
+    def case_lst(lst: str|list[str], kcase: Literal[1, 2]) -> set[str]:
+        """
+        Entrega las columnas (k_case=1) o filas (k_case=2) de las 'cell' que forman lst
+
+        Ejemplo:
+        lst = ['A10', 'D20', 'A20']
+        XlRef.case_lst(lst, 1) == {'A', 'D'}
+        XlRef.case_lst(lst, 2) == {'10', '20'}
+
+        """
+        if isinstance(lst, str):
+            lst = [lst]
+        answ = set(
+            tpl[kcase] for x in lst 
+            if (tpl := cell_pattern.match(x).groups())
+        )
+        return answ
 
     def xlslice_corners(self):
         adrs = f'{self.adr}:{self.adr}'.split(':', 2)[:2]
@@ -476,7 +517,8 @@ class XlRef:
 
         coord1, coord2 = self._coords, other._coords
         m = 2 if other.isCell() else 4
-        bflag = all(coord1[k := n % 2] <= coord2[n] <= coord1[k + 2] for n in range(m))
+        mslice = (m,) if self.xlref_type == 3 else (self.xlref_type - 2, m, 2)
+        bflag = all(coord1[k := n % 2] <= coord2[n] <= coord1[k + 2] for n in range(*mslice))
         return bflag
 
     def __str__(self):
