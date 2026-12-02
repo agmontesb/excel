@@ -609,107 +609,6 @@ class ExcelWorksheet(ExcelCollection):
             ws.broadcast_changes(to_broadcast, field='cell')
         self._data_rgn = None
 
-    def process_codes_to_delete(ws, to_process: dict['ExcelTable', set[str]], offset_kwargs):
-        """
-
-        """
-        for tbl, codes in to_process.items():
-            err_ref_cell, err_ref_code = next(
-                zip(*ws.register_links(
-                    tbl, [f"'{ws.title}'!{XlErrors.REF_ERROR.code}"], default_value=XlErrors.REF_ERROR
-                    )
-                )
-            )[:2]
-            df = tbl.data
-            cells, codes = zip(*list(df.loc[df.code.isin(codes)].code.items()))
-
-            # ** Modificación de fórmulas que están enlazadas con los códigos a eliminar **          
-            direct_desc = flatten_sets(df.loc[list(cells)].dependents) - set(codes)
-
-            ext_deps = tbl.external_dependents(tbl.data.code.to_list())
-            ext_pairs = {}
-            [ext_pairs.setdefault(tpl[0], set()).add(tpl[1]) for addr in set(ext_deps.dependent.to_list()) if (tpl := tbl_address(addr))]
-            # Se hace esta asignación acá para asegur que la propagación del error 
-            # se haga solo hasta el final que se procesan las tablas en que efectivamente 
-            # se borraron las filas/columnas
-            ext_pairs[tbl.parent.id] = set(direct_desc)
-
-            k_case = 1 if 'col_offset' in offset_kwargs else 2
-            case_lst = XlRef.case_lst
-            fnc = code_alpha if k_case == 1 else int
-
-            changes = list(collections.Counter(case_lst(cells, k_case)).keys())
-            changes.sort(key=fnc)
-
-            err_ref = err_ref_cell
-            err_sht_code, _ = tbl_address(err_ref_code)
-            err_sht = ws.parent[f'#{err_sht_code}'].title
-
-            shr_pattern = [
-                re.compile(rf"(?<='{err_sht}'!)\$?[A-Z]+\$?[0-9]+(?::\$?[A-Z]\$?[0-9]+)?"),
-                re.compile(rf"(?:(?<='{err_sht}'!)|(?<=[^:!]))\$?[A-Z]+\$?[0-9]+(?::\$?[A-Z]\$?[0-9]+)?")
-            ]
-            wb = ws.parent
-            for ws_id, cell_codes in ext_pairs.items():
-                sht = wb[f'#{ws_id}']
-                tbl_ids = {}
-                [tbl_ids.setdefault(tpl[1], set()).add(addr) for addr in cell_codes if (tpl := cell_address(addr))]
-                for tbl_id, direct_desc in tbl_ids.items():
-                    df = sht[f'#{tbl_id}'].data
-
-                    mask = df.code.isin(direct_desc)
-                    fmls_df = df.loc[mask, ['fml', 'code']]
-
-                    # transformación fml a dominio cell
-                    code_ndx = dict(zip(df.code, df.index))
-                    fmls_df.fml = fmls_df.fml.apply(lambda fml: ExcelTable.translate_fml(fml, code_ndx))
-
-                    comp_pattern = shr_pattern[sht.title == err_sht]
-
-                    fmls_df.loc[:, 'fml'] = fmls_df.fml.str.replace(
-                        comp_pattern,
-                        lambda m: shrink_range(m[0], changes),
-                        regex=True
-                    )
-
-                    fmls_map = fmls_df.fml.to_dict()
-                    sht[f'#{tbl_id}'].set_formulas(fmls_map)
-
-            df = tbl.data
-            # Modificación de códigos
-            df.loc[list(cells), 'code'] = err_ref_code
-            
-            tbl.data = df
-            changes = {fcode: err_ref_code for code in codes if (fcode := code if '!' in code else f"'{ws.id}'!{code}" )}
-            ws.broadcast_changes(changes, field='code')
-
-        # Eliminamos de las tablas involucradas los códigos a eliminar 
-        tbls = ws.associated_table(XlErrors.REF_ERROR.code, scope='parameter')
-        for tbl in tbls:
-            df = tbl.data
-            # Nos aseguramos que no existen duplicados
-            nitems = df.code.tolist().count(err_ref_code)
-            if nitems == 0:
-                ws.reset_link(tbl, err_ref_code, reset_params=True)
-            if nitems - int(err_ref in df) == 0:
-                # No se tienen códigos de error o ya han sido compactados
-                continue
-            mask = df.code.eq(err_ref_code)
-            to_recalc = flatten_sets(df.loc[mask].dependents.tolist())
-            tbl.data = df = df.drop(df.index[mask], axis=0)
-
-            mask = df.fml.str.replace('$', '').str.contains(err_ref_code)
-            error_origens = df.code[mask].tolist()
-            to_recalc = to_recalc - set(error_origens) 
-            if error_origens:
-                ws.propagate_error(XlErrors.REF_ERROR, [f"'{tbl.parent.id}'!{code}" for code in error_origens])
-            if tbl.parent.id == ws.id:
-                kwargs = {'tbls':[tbl], **offset_kwargs}
-                ws.insert(**kwargs)
-            tbl.changed.extend(to_recalc)
-            tbl.recalculate(tbl.recalc)
-        pass
-
     def delete_codes(ws, tbls: list[ExcelTable], items: set[str], items_type: Literal[1, 2], with_parameters: bool = True):
 
         wb = ws.parent
@@ -1743,7 +1642,7 @@ class ExcelTable(ExcelObject):
             .set_index('code')
         )
         formulas = []
-        equiv_table = dict(zip(df.index, df.index))
+        equiv_table = dict(zip(df.index, df.cell))
         for (res_order, ftype), cells in df[gmask].groupby(['res_order', 'ftype']):
             cells.fml = cells.fml.apply(lambda fml: self.translate_fml(fml, equiv_table, map_error=True))
             # cells.fml = self.encoder('decode', cells.fml, df=df)

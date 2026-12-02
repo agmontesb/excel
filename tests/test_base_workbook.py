@@ -32,6 +32,56 @@ class TestKnownBugs:
 
     # next bug = 010
 
+    def test_bug008_del_tbl(self):
+        """
+        Bug:
+        Cuando se borra una tabla utilizando el comando 'del table' no se elimina su registro dentro
+        del worksheet/workbook. No implementado 'del worksheet'
+        """
+        bSolved = False
+
+        wb = ExcelWorkbook('MyBook')
+        sht1 = wb.create_worksheet('Sht1')
+        tbl1 = sht1.create_table('tbl1', 'A1:P100')
+        sht2 = wb.create_worksheet('Sht2')
+        tbl2 = sht2.create_table('tbl2', 'A1:P100')
+
+        tbl1.set_formulas({'A1': "=SUM('Sht2'!A1:A10)"}, recalc=True)
+        tbl2.set_values({'A5':20}, recalc=True)
+        tbl2_name = tbl2.title
+
+        del tbl2
+
+        assert (not bSolved) ^ (tbl2_name not in sht2.tablenames), "No desaparece tbl2_name de sht2.tablenames"
+        assert (not bSolved) ^ (XlErrors.REF_ERROR.code in tbl1), "No aparece error en tablas asociadas a tabla eliminada"
+
+
+    def test_bug007_fmls_external_links(self):
+        """
+        Bug:
+        Cuando en una tabla una fórmula incluye un rango de valores de otra tabla ("=SUM('Sht2'!A1:A10)"), 
+        y se introduce en la otra tabla ('Sht2') un valor entre los denotados por el rango ('A5'), la celda
+        con la fórmula no se recalcula convenientemente.
+        """
+        bSolved = False
+
+        wb = ExcelWorkbook('MyBook')
+        sht1 = wb.create_worksheet('Sht1')
+        tbl1 = sht1.create_table('tbl1', 'A1:P100')
+        sht2 = wb.create_worksheet('Sht2')
+        tbl2 = sht2.create_table('tbl2', 'A1:P100')
+
+        tbl1.set_formulas({'A1': "=SUM('Sht2'!A1:A10)"}, recalc=True)
+        tbl2.set_values({'A5':20}, recalc=True)
+
+        assert tbl2.cells(5, 'A').value == 20
+        assert tbl1.cells(1, 'A').formula == "=SUM('Sht2'!A1:A10)"
+        assert tbl1.cells(1, 'A').value == (20 if bSolved else 0), "No arrastra valor de sheet2 a sheet1"
+    pass
+
+
+class TestSolvedBugs:
+
     def test_bug009_del_cols(self):
         """
         Bug:
@@ -123,55 +173,6 @@ class TestKnownBugs:
 
         assert (not bSolved ) ^ all(predicate(req_vals, 'value'))
 
-    def test_bug008_del_tbl(self):
-        """
-        Bug:
-        Cuando se borra una tabla utilizando el comando 'del table' no se elimina su registro dentro
-        del worksheet/workbook. No implementado 'del worksheet'
-        """
-        bSolved = False
-
-        wb = ExcelWorkbook('MyBook')
-        sht1 = wb.create_worksheet('Sht1')
-        tbl1 = sht1.create_table('tbl1', 'A1:P100')
-        sht2 = wb.create_worksheet('Sht2')
-        tbl2 = sht2.create_table('tbl2', 'A1:P100')
-
-        tbl1.set_formulas({'A1': "=SUM('Sht2'!A1:A10)"}, recalc=True)
-        tbl2.set_values({'A5':20}, recalc=True)
-        tbl2_name = tbl2.title
-
-        del tbl2
-
-        assert (not bSolved) ^ (tbl2_name not in sht2.tablenames), "No desaparece tbl2_name de sht2.tablenames"
-        assert (not bSolved) ^ (XlErrors.REF_ERROR.code in tbl1), "No aparece error en tablas asociadas a tabla eliminada"
-
-
-    def test_bug007_fmls_external_links(self):
-        """
-        Bug:
-        Cuando en una tabla una fórmula incluye un rango de valores de otra tabla ("=SUM('Sht2'!A1:A10)"), 
-        y se introduce en la otra tabla ('Sht2') un valor entre los denotados por el rango ('A5'), la celda
-        con la fórmula no se recalcula convenientemente.
-        """
-        bSolved = False
-
-        wb = ExcelWorkbook('MyBook')
-        sht1 = wb.create_worksheet('Sht1')
-        tbl1 = sht1.create_table('tbl1', 'A1:P100')
-        sht2 = wb.create_worksheet('Sht2')
-        tbl2 = sht2.create_table('tbl2', 'A1:P100')
-
-        tbl1.set_formulas({'A1': "=SUM('Sht2'!A1:A10)"}, recalc=True)
-        tbl2.set_values({'A5':20}, recalc=True)
-
-        assert tbl2.cells(5, 'A').value == 20
-        assert tbl1.cells(1, 'A').formula == "=SUM('Sht2'!A1:A10)"
-        assert tbl1.cells(1, 'A').value == (20 if bSolved else 0), "No arrastra valor de sheet2 a sheet1"
-    pass
-
-
-class TestSolvedBugs:
 
     def test_bug001_formulas_with_ranges(self):
         """
