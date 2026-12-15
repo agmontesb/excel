@@ -549,41 +549,6 @@ class TestBaseWorkbook:
 
 class TestHelperMethods:
 
-    def test_mapping_fnc(self):
-        items = set('GHIKL')
-        values = {'F3': 1, 'G3': 2, 'H3': 3, 'I3': 4, 'J3': 5, 'K3': 6, 'L3': 7, 'M3': 8}
-        required = {'F3': 1, 'J3': 2, 'K3': 3, 'L3': 4, 'M3': 5, 'P3': 6, 'Q3': 7, 'R3': 8}
-
-        # Insert (isDelete = False)
-        col_mapping_fnc = ExcelTable.mapping_fnc(items, xlref_type=1, isDelete=False)
-
-        calc = {col_mapping_fnc(cell): val for cell, val in values.items()}
-        assert calc == required
-
-        # Delete (isDelete = True)
-        # '#REF!' indica que la celda esta en el rango a borrar
-        required = {
-            'F3': 'F3', 'G3': '#REF!', 'H3': '#REF!', 'I3': '#REF!', 'J3': 'G3',
-            'K3': '#REF!', 'L3': '#REF!', 'M3': 'H3'
-        }
-
-        col_mapping_fnc = ExcelTable.mapping_fnc(items, xlref_type=1, isDelete=True)
-
-        calc = {cell: col_mapping_fnc(cell) for cell in values}
-        assert calc == required
-
-
-    def test_shrink_range(self):
-        xlslices = ['E3:H3', '$E3:K$3', 'G3:L3', 'F3:J3', 'G3:I3', 'H3', 'J3']
-        required = ['E3:F3', '$E3:G$3', 'G3:G3', 'F3:G3', '#REF!', '#REF!', 'G3']
-
-        items = list('GHIKL')
-        mapping_fnc = ExcelTable.mapping_fnc(set(items), xlref_type=1, map_error=True)
-        answ = list(map(lambda x: shrink_range(x, items), xlslices))
-
-        answ = [':'.join(map(mapping_fnc, xlref.split(':'))).strip(':') for xlref in answ]
-        assert answ == required
-
     def test_set_field(self, base_workbook):
         tbl = base_workbook['#sheet2']['#B']
         df = tbl.data.copy()

@@ -186,6 +186,8 @@ CIRCULAR_REF = CircularRef()
 
 class XlRef:
 
+    _coord_fmt = '{: >7s}'
+
     def __init__(self, xlref: str | tuple[int, int] | tuple[int, int, int, int], sheet:str|None = None):
         self.sheet = sheet
         if isinstance(xlref, str):
@@ -222,7 +224,9 @@ class XlRef:
             tl_col, br_col = map(alpha_code, coords[1::2])
             self.adr = ':'.join(f'{y}{x}' for x, y in list(zip((tl_row, br_row), (tl_col, br_col)))[:n//2])
         coords = (tl_row, tl_col, br_row, br_col)
-        self._coords = list(map('{: >7s}'.format, coords))
+        self._coords = list(map(self._coord_fmt.format, coords))
+
+
 
     def isCell(self) -> bool:
         """

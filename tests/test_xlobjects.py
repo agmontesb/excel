@@ -72,7 +72,7 @@ class Test_XlRef:
         ('A1:B5', False, [f'{col}{row}' for col in 'AB' for row in range(1, 6)]),
     ])
     def test_cells(self, xlrefstr, column_wise, answer):
-        assert list(XlRef(xlrefstr).cells(column_wise)) == answer
+        assert list(XlRef(xlrefstr).cells(column_wise=column_wise)) == answer
 
     @pytest.mark.parametrize("xlrefstr_base, xlrefstr, answer", [
         ('B5:D15', 'A1:C10', 'B5:C10'), 
