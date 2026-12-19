@@ -3,10 +3,8 @@ import itertools
 from typing import Literal, Callable
 from bisect import bisect_right
 
-from xlpatterns import tbl_address, cell_pattern
+from xlpatterns import tbl_address, cell_pattern, cell_address, alpha_code, code_alpha, pass_anchors
 from xlobjects import XlRef, XlErrors
-from excel_workbook import pass_anchors, code_alpha, alpha_code, cell_address
-
 
 
 def transform_xlslices(xlslices, xlref_type):
@@ -321,29 +319,34 @@ for ncase in items:
             coords[xlref_type%2] = key
             row, col = map(str.strip, coords)
             anchor_mappings.append(f'{col}{row}')
+
         anchor_mappings = list(map(pass_anchors, anchors, anchor_mappings))
         return f'{prefix}{":".join(anchor_mappings)}'
     
-    def gen_mask_fnc(cell, rsrch_tpl, csrch_tpl, asBool):
+    def gen_mask_fnc(cell, rsrch_tpl, csrch_tpl, asInt):
         coords = XlRef(cell)._coords[:2]
 
         srch_tpls = [rsrch_tpl, csrch_tpl]
         nxlref = None
         tpls = list(zip(coords, srch_tpls))
+        nflags = 0
+        ntpls = 0
         for npos in (1, 0):
             axis, srch_tpl = tpls[(xlref_type + npos)%2]
             if srch_tpl is None:
                 continue
+            ntpls += 1 
             ndxs, tbl = srch_tpl
 
             ndx = bisect_right(ndxs, axis) - 1
             bflag = ndx >= 0 and tbl[ndx][0] >= axis
-            if not bflag:
-                nxlref = None
-                break
-            nxlref = tbl[ndx][1] if nxlref is None else nxlref & tbl[ndx][1]
-        if asBool:
-            return not nxlref
+            if bflag:
+                nflags += bool(tbl[ndx][1])
+                nxlref = tbl[ndx][1] if nxlref is None else nxlref & tbl[ndx][1]
+
+        if asInt:
+            answ = -1 if (not nxlref and nflags in (0, 2)) else int(not (bflag and bool(nxlref)) if ntpls == 1 else nflags % ntpls)
+            return answ
         answ = None
         if nxlref:
             xlref = nxlref.copy().pop()
@@ -361,23 +364,25 @@ for ncase in items:
 
     assert shift in ['row', 'col', 'up', 'down', 'left', 'right'], "Not a valid option for shift parameter"
     mask_fnc = None
-    if xlref_type == 3 and shift in ('right', 'down', 'left', 'up'):
-        if shift in ('right', 'down'):
-            assert not isDelete, f"shift={shift}, not a valid option for Insert action"
-            xlref_type = 1 if shift == 'right' else 2
+    if xlref_type < 3:
+        shift = 'col' if xlref_type == 1 else 'row'
+    else:   # xlref_type = 3
+        if shift in ('right', 'down', 'left', 'up'):
+            if shift in ('right', 'down'):
+                assert not isDelete, f"shift={shift}, not a valid option for Insert action"
+                xlref_type = 1 if shift == 'right' else 2
+            else:
+                assert isDelete, f"shift={shift}, not a valid option for Delete action"
+                xlref_type = 1 if shift == 'left' else 2
+        
+            alpha_fnc, code_fnc = (alpha_code, code_alpha) if xlref_type == 1 else (str, int) 
+            rsrch_tpl = srch_tbl(xlslices, axis=0)
+            csrch_tpl =  srch_tbl(xlslices, axis=1)
+
+            mask_fnc = lambda cell, *, rsrch_tpl=rsrch_tpl, csrch_tpl=csrch_tpl, asBool=True: gen_mask_fnc(cell, rsrch_tpl, csrch_tpl, asBool)
         else:
-            assert isDelete, f"shift={shift}, not a valid option for Delete action"
-            xlref_type = 1 if shift == 'left' else 2
-    
-        alpha_fnc, code_fnc = (alpha_code, code_alpha) if xlref_type == 1 else (str, int) 
-        rsrch_tpl = srch_tbl(xlslices, axis=0)
-        csrch_tpl =  srch_tbl(xlslices, axis=1)
-
-        mask_fnc = lambda cell, *, rsrch_tpl=rsrch_tpl, csrch_tpl=csrch_tpl, asBool=True: gen_mask_fnc(cell, rsrch_tpl, csrch_tpl, asBool)
-
-    if xlref_type == 3:
-        xlref_type = 1 if shift == 'col' else 2
-        xlslices = transform_xlslices(xlslices, xlref_type)
+            xlref_type = 1 if shift == 'col' else 2
+            xlslices = transform_xlslices(xlslices, xlref_type)
 
     alpha_fnc, code_fnc = (alpha_code, code_alpha) if xlref_type == 1 else (str, int) 
 

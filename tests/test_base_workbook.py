@@ -14,7 +14,7 @@ from excel_workbook import (
     TABLE_DATA_MAP, ExcelWorkbook, ExcelTable, XlErrors, 
     cell_address, cell_pattern, pythonize_fml, cells_in_range,
     tbl_address, rgn_pattern, EMPTY_CELL, LINK_PREFIX,
-    CIRCULAR_REF, link_pattern, XlRef, shrink_range
+    CIRCULAR_REF, link_pattern, XlRef, flatten_iters
     )
 from utilities import TableComparator, tbl_data
 from fixtures import static_workbook as base_workbook
@@ -687,6 +687,72 @@ class TestErrorHandling:
 
 
 class TestModTables:
+
+    @pytest.mark.parametrize("shift, items", [
+        ['col', ('G5:K8', 'F5:F6', 'G5:G6', 'F8:F9', 'G8:G9', 'G7:K7')],
+        ['row', ('J5:N5', 'F5:G5', 'I5:J5', '#REF!', '#REF!', '#REF!')],
+        ['left', ('J5:N8', 'F5:G6', 'I5:J6', 'F8:G9', 'I8:J9', 'G7:K7')],
+        ['up', ('J5:N8', 'F5:G6', 'I5:J6', 'F8:G9', 'I8:J9', 'J7:N7')],
+    ])
+    def test_delete_xlref_ranges(self, shift, items):
+        wb = ExcelWorkbook('MyBook')
+        sht = wb.create_worksheet('MySht')
+        tbl = sht.create_table('tbl1', 'A1:P100')
+
+        cells = tuple([f'{col}{row}' for row in range(1, 4) for col in 'AB'])
+        fmls = ('=SUM(J5:N8)', '=SUM(F5:G6)', '=SUM(I5:J6)', '=SUM(F8:G9)', '=SUM(I8:J9)', '=SUM(I7:O7)')
+        fmls_map = dict(zip(*(cells, fmls)))
+        tbl.set_formulas(fmls_map, recalc=True)
+
+        xlrefs = ['G6:I8', 'O7:O9']
+        sht.delete(xlrefs, shift=shift)
+
+        required = [f'=SUM({xlref})' for xlref in items]
+        calculated = [tbl.cells(f'{row}', f'{col}').formula for row in range(1, 4) for col in 'AB']
+        assert required == calculated
+
+
+    @pytest.mark.parametrize("shift, items1, items2", [
+        # delete, 'row' --> 4
+        ['row', ('5', '6', '7', '8', '9', '10'), ('5', '#REF!', '#REF!', '#REF!', '#REF!', '6')],
+        # delete, 'col' --> 5
+        ['col', ('F', 'G', 'H', 'I', 'J', 'N', 'O', 'P'), ('F', '#REF!', '#REF!', '#REF!', 'G', 'K', '#REF!', 'L')],
+        # delete, 'left' --> 6
+        ['left', None, [['F5'], ['#REF!', 'G6', 'K6'], ['#REF!', 'L7'], ['G8'], ['H9', 'J9', 'O9']]],
+        # delete, 'up' --> 7
+        ['up', None, [['F5'], ['#REF!', 'J6', 'N6'], ['#REF!', 'P7'], ['J8'], ['H6', 'J9', 'P9']]],
+    ])
+    def test_delete_xlref_cells(self, shift, items1, items2):
+        wb = ExcelWorkbook('MyBook')
+        sht = wb.create_worksheet('MySht')
+        tbl = sht.create_table('tbl1', 'A1:P100')
+        all_cells = [
+            *[[f'{col}{row}' for col in list('FGHIJ')] for row in range(5, 10)],
+            *[[f'{col}{row}' for col in list('NOP')] for row in range(6, 11)]
+        ]
+        cell_slices = ['G6:I8', 'O7:O9']
+        special_cells = [['F5'], ['G6', 'J6', 'N6'], ['O7', 'P7'], ['J8'], ['H9', 'J9', 'P9']]
+
+        vals = {cell: cell for cell in flatten_iters(all_cells, list)}
+        tbl.set_values(vals, recalc=True)
+        sht.delete(cell_slices, shift=shift)
+        items1 = items1 or special_cells
+        if shift in ('left', 'up'):
+            items1, items2 = map(lambda x: flatten_iters(x, list), (items1, items2))
+        required = dict([tpl for tpl in zip(items2, items1) if tpl[0] != '#REF!'])
+        s = (
+            tbl.minimum_table(False)
+            .stack()
+        )
+        s.index = [f'{column}{row}' for row, column in s.index]
+        msk = s.values != EMPTY_CELL
+        calculated = s.loc[msk].to_dict()
+
+        if shift in ('row', 'col'):
+            ndx = 0 if shift == 'row' else 1
+            calculated = dict((cell_address(key)[ndx], cell_address(val)[ndx]) for key, val in calculated.items())
+
+        assert all(required[key] == calculated[key] for key in required)
 
     @pytest.mark.parametrize("ws_name, cell_slice, answer", [
         ('Parameters and inner links', 'G', dict(unchanged=[], zoomed_in=['sht2_tbl1', 'sht2_tbl2'], displaced=[])),

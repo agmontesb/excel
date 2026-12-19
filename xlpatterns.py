@@ -265,7 +265,6 @@ def from_r1c1_a1(cell: str) -> str:
     col_str = alpha_code(col_num)
     return f'{prefix}{col_str}{row_num}'
 
-
 def formulaR1C1(formulaA1: str, refA1: str) -> list[str]:
     _, ref_col, ref_row = from_a1_tuple(refA1)
     
@@ -295,6 +294,22 @@ def formulaR1C1(formulaA1: str, refA1: str) -> list[str]:
     answ = rgn_pattern.sub(fn, formulaA1)
     return answ
 
+def pass_anchors(coord1, coord2):
+    """
+        ('A12', '$D2') => 'D2'
+        ('A12', '$D$2') => 'D2'
+        ('$A12', '$D$2') => '$D2'
+        ('A$12', '$D$2') => 'D$2'
+        ("'sheet1'!A$12", '$D2') => 'D$2'
+        ("'sheet1'!A$12", "'sheet2'!$D2") => "'sheet2'!D$2"
+
+    """
+    if '$' not in coord1:
+        return coord2
+    anchors = ['$' if x[0] == '$' else '' for x in cell_pattern.match(coord1).groups()[1:]]
+    sheet_name, *coords = cell_pattern.findall(coord2.replace('$', ''))[0]
+    sheet = '' if not sheet_name else f"'{sheet_name}'!"
+    return sheet + ''.join(x for tup in zip(anchors, coords) for x in tup)
 
 
 def main():
