@@ -125,7 +125,8 @@ def pythonize_fml(fml: str, table_name: str, axis: None|Literal[0,1]=None, mask=
             case 'SHEET':
                 lst_id = token_chr
             case 'ERROR':
-                err_value = XlErrors(token_chr)
+                m = re.match(r'#.+?[?!]', token_chr)
+                err_value = XlErrors(m[0])
                 err_str = f'XlErrors.{err_value.name}'
                 py_term = err_str
                 pyfml += py_term
@@ -394,14 +395,92 @@ class ExcelWorkbook(ExcelCollection):
         self.count += 1
         return f'sheet{"" if self.count == 0 else self.count}'
 
-    # def create_worksheet(self, sheet_name:str, ins_point:int = None) -> "ExcelWorksheet":
-    #     return self._create_object(sheet_name, ins_point)
+    def table_from_fullid(wb, tbl_fullid: str | Sequence[str]):
+        if bflag := isinstance(tbl_fullid, str):
+            tbl_fullid = (tbl_fullid,)
+
+        answ = []
+        for full_id in tbl_fullid:
+            try:
+                tpl_id = tbl_address(full_id)
+                sht_id, tbl_id = map(lambda id: f'#{id}', tpl_id)
+                tbl = wb[sht_id][tbl_id]
+            except:
+                tbl = None
+            answ.append(tbl)
+        return answ[0] if bflag else answ
+
 
     create_worksheet = ExcelCollection._create_object
 
     sheetnames = property(ExcelCollection.objectnames)
 
     sheets = property(ExcelCollection.objects)
+
+    def delete_sheet(wb, ws_name: str | ExcelWorksheet):
+        if isinstance(ws_name, str):
+            ws = wb[ws_name]
+        else:
+            ws = ws_name
+        prefix = f"'{ws.title}'!"
+        
+        tbls = set()
+        lnks = set()
+        for tbl in ws.tables:
+            to_unlink = tbl.links(isCoded=True)
+            [ws.reset_link(tbl, link_code, reset_params=True) for link_code in to_unlink]
+
+            try:
+                lnk_codes = set(tbl.external_dependents().index.tolist())
+            except AttributeError:
+                continue
+            for lnk_code in lnk_codes:
+                lnk_tbls = wb.table_from_fullid(wb.links[lnk_code])
+                tbls.update(lnk_tbls)
+                [ws.reset_link(tbl, lnk_code, reset_params=True) for tbl in lnk_tbls]
+            lnks.update(lnk_codes)
+
+        # parameters
+        for param in ws.parameters():
+            param_tbls = ws.associated_table(param, scope='parameter')
+            link_code = ws.parameter_code(param)
+            [ws.reset_link(tbl, link_code, reset_params=True) for tbl in param_tbls]
+            lnks.add(link_code)
+            tbls.update(param_tbls)
+
+        tbls = [tbl for tbl in tbls if tbl.parent.id != ws.id]
+        for tbl in tbls:
+            df = tbl.data
+            cell_msk = df.code.isin(lnks)
+            dependents = flatten_sets(df.loc[cell_msk].dependents)
+
+            fml_msk = df.code.isin(dependents)
+            fmls = df.loc[fml_msk].fml.values.tolist()
+            equiv_tbl = dict(zip(df.code, df.index))
+            [equiv_tbl.__setitem__(code, val) for code in lnks if (val := equiv_tbl.get(code, '#REF!').replace(prefix, str(XlErrors.REF_ERROR)))]
+            
+            trn_fml = lambda fml: ExcelTable.translate_fml(fml, equiv_tbl)
+            fmls = list(map(trn_fml, fmls))
+
+            equiv_tbl = df.loc[~cell_msk].code.to_dict()
+
+            fmls = list(map(trn_fml, fmls))
+            df.loc[fml_msk, 'fml'] = fmls
+            
+            df.drop(index=df.loc[cell_msk].index, inplace=True)
+            tbl.data = df
+
+            tbl.changed.extend(df.loc[fml_msk].code.tolist())
+            tbl.recalculate(True)
+
+        for tbl in ws.tables:
+            tbl.data = tbl.create_dataframe()
+            tbl.parent = None
+        ws.tables.clear()
+        ndx = wb.sheetnames.index(ws.title)
+        wb.sheets.pop(ndx)
+
+
 
 
 class ExcelWorksheet(ExcelCollection):
@@ -660,7 +739,7 @@ class ExcelWorksheet(ExcelCollection):
             ws_title = tbl.parent.title
             sht_pattern = sht_patterns[ws_title == ws.title]
             cells, fmls = zip(*fmls_map.items())
-            if ws_title == ws.title:
+            if ws_title == ws.title and tbl in tbls:
                 cells = list(map(xlref_mapping_fnc, cells))
             fmls = [sht_pattern.sub(lambda m: xlref_mapping_fnc(m[0]), fml)  for fml in fmls]
             fmls_map = dict(zip(cells, fmls))
@@ -701,6 +780,73 @@ class ExcelWorksheet(ExcelCollection):
         return alpha_code(self.count)
 
     create_table = ExcelCollection._create_object
+
+    def delete_table(ws, tbl_name: str | ExcelTable | list[ExcelTable]):
+        wb = ws.parent
+        if isinstance(tbl_name, str):
+            if tbl_name.startswith('#') and '!' in tbl_name:
+                tbls_to_delete = [wb.table_from_fullid(tbl_name[1:])]
+            else:
+                tbls_to_delete = [ws[tbl_name]]
+        elif isinstance(tbl_name, ExcelTable):
+            tbls_to_delete = [tbl_name]
+        else:
+            tbls_to_delete = tbl_name
+
+        for tbl in tbls_to_delete:
+            tbl_name = tbl.title
+            
+            tbls = set()
+            lnks = set()
+
+            try:
+                lnk_codes = set(tbl.external_dependents().index.tolist())
+            except AttributeError:
+                lnk_codes = set()
+
+            for lnk_code in lnk_codes:
+                lnk_tbls = wb.table_from_fullid(wb.links[lnk_code])
+                tbls.update(lnk_tbls)
+                [ws.reset_link(tbl, lnk_code, reset_params=True) for tbl in lnk_tbls]
+            lnks.update(lnk_codes)
+
+            # parameters
+            to_unlink = tbl.links(isCoded=True)
+            [ws.reset_link(tbl, link_code, reset_params=True) for link_code in to_unlink]
+
+            for tbl in tbls:
+                if tbl in tbls_to_delete:
+                    continue
+                df = tbl.data
+                cell_msk = df.code.isin(lnks)
+                dependents = flatten_sets(df.loc[cell_msk].dependents)
+
+                val = f"'{ws.title}'!{XlErrors.REF_ERROR}" if tbl.parent.id != ws.id else str(XlErrors.REF_ERROR)
+                fml_msk = df.code.isin(dependents)
+                fmls = df.loc[fml_msk].fml.values.tolist()
+                equiv_tbl = dict(zip(df.code, df.index))
+                [equiv_tbl.__setitem__(code, val) for code in lnks]
+                
+                trn_fml = lambda fml: ExcelTable.translate_fml(fml, equiv_tbl)
+                fmls = list(map(trn_fml, fmls))
+
+                equiv_tbl = df.loc[~cell_msk].code.to_dict()
+
+                fmls = list(map(trn_fml, fmls))
+                df.loc[fml_msk, 'fml'] = fmls
+                
+                df.drop(index=df.loc[cell_msk].index, inplace=True)
+                tbl.data = df
+
+                tbl.changed.extend(df.loc[fml_msk].code.tolist())
+                tbl.recalculate(True)
+
+            ndx = ws.tablenames.index(tbl_name)
+            tbl = ws.tables.pop(ndx)
+            tbl.parent = None
+            tbl.data = tbl.create_dataframe()
+
+
 
     @property
     def tablenames(self):
@@ -888,6 +1034,10 @@ class ExcelTable(ExcelObject):
         self.pack_data()
         self.recalculate(recalc=True)
         pass
+
+    @property
+    def full_id(tbl):
+        return f"'{tbl.parent.id}'!{tbl.id}"
 
     @property
     def recalc(tbl) -> bool:
@@ -1078,6 +1228,11 @@ class ExcelTable(ExcelObject):
         Entrega un mapeo de code a modified cells para que la ws parent lo broadcast al resto del wb
         """
         df = tbl.data
+
+        if (data_rng := mapping_fnc(tbl.data_rng)) == str(XlErrors.REF_ERROR):
+            return {}
+        tbl.data_rng = data_rng
+
         if mask_fnc:
             mask = df.index.map(lambda cell: bool(mask_fnc(cell)))
             df = df.loc[mask]
@@ -1095,10 +1250,6 @@ class ExcelTable(ExcelObject):
             pairs = {}
 
         tbl.data.rename(index=cells_map, inplace=True)
-
-        data_rng = XlRef(tbl.data_rng)
-        corners = [mapping_fnc(cell, isDelete=isDelete) for cell in data_rng.xlslice_corners()]
-        tbl.data_rng = ':'.join(corners)
 
         if not pairs:
             return {}
@@ -2042,10 +2193,12 @@ class ExcelTable(ExcelObject):
 
     @classmethod
     def translate_fml(cls, fml: str, equiv_table: dict[str, str], map_error:bool=False):
-        xlrefs = rgn_pattern.findall(fml)
+        pattern = f'({XlErrors.REF_ERROR})*({rgn_pattern.pattern})' 
+        xlrefs = [tpl[1] for tpl in re.findall(pattern, fml) if not tpl[0]]
         if not xlrefs:
             return fml
-        fml_fmt = rgn_pattern.sub(lambda m: '{}', fml.replace('{', '{{').replace('}', '}}'))
+        sub_fnc = lambda m: m[0] if m[1] else '{}'
+        fml_fmt = re.sub(pattern, sub_fnc, fml.replace('{', '{{').replace('}', '}}'))
         mod_xlrefs = []
         for xlref in xlrefs:
             sht, rng = tbl_address(xlref)

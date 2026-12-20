@@ -688,6 +688,39 @@ class TestErrorHandling:
 
 class TestModTables:
 
+    def test_delete_table(self, base_workbook):
+        wb = base_workbook
+        ws = wb.sheets[1]
+        tbl_name = ws.tablenames[0]
+        full_id = ws[tbl_name].full_id
+
+        ws.delete_table(tbl_name)
+
+        all_tbls = flatten_iters([
+            [
+                tbl.full_id
+                for tbl in ws.tables 
+            ]
+            for ws in wb.sheets
+        ], set)
+
+        assert tbl_name not in ws.tablenames
+        assert full_id not in all_tbls
+        assert not (flatten_iters(wb.links.values(), set) - all_tbls)
+
+    def test_delete_sheet(self, base_workbook):
+        wb = base_workbook
+        ws_name = wb.sheetnames[1]
+        ws = wb[ws_name]
+        ws_pfx = f"'{ws.id}'!"
+        ws_tbl_ids = [tbl.full_id for tbl in ws.tables]
+
+        wb.delete_sheet(ws_name)
+
+        assert ws_name not in wb.sheetnames
+        assert not [wb_lnk for wb_lnk in wb.links.keys() if wb_lnk.startswith(ws_pfx)]
+        assert not flatten_iters(wb.links.values(), set).intersection(ws_tbl_ids)
+
     @pytest.mark.parametrize("shift, items", [
         ['col', ('G5:K8', 'F5:F6', 'G5:G6', 'F8:F9', 'G8:G9', 'G7:K7')],
         ['row', ('J5:N5', 'F5:G5', 'I5:J5', '#REF!', '#REF!', '#REF!')],

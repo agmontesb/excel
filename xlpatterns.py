@@ -16,7 +16,7 @@ token_specification = [
     ('CLOSEP', r'\)'),  # Line endings
     ('BOOL', r'TRUE|FALSE'),  # Line endings
     ('SHEET', r"'[^']+'!"),  # Sheet names
-    ('ERROR', r'#[A-Z/0]+[!?]'), # Error values
+    ('ERROR', r'#[A-Z/0]+[!?][A-Z:0-9]*'), # Error values
     ('FUNCTION', r'[A-Z0-9\.]+(?=\()'),  # Skip over spaces and tabs
     ('CELL', r'\$?[A-Z][A-Z]*\$?[1-9][0-9]*'),  # Identifiers
     ('SKIP', r'[ %]+'),  # Skip over spaces and tabs
